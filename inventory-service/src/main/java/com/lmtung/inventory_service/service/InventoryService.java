@@ -4,6 +4,7 @@ import com.lmtung.inventory_service.dto.InventoryDeductRequest;
 import com.lmtung.inventory_service.dto.InventoryDeductResponse;
 import com.lmtung.inventory_service.dto.InventoryItemRequest;
 import com.lmtung.inventory_service.dto.InventoryItemResponse;
+import com.lmtung.inventory_service.dto.InventoryQuantityResponse;
 import com.lmtung.inventory_service.exception.InsufficientStockException;
 import com.lmtung.inventory_service.exception.InventoryNotFoundException;
 import com.lmtung.inventory_service.model.Inventory;
@@ -22,6 +23,18 @@ import java.util.TreeMap;
 public class InventoryService {
 
     private final InventoryRepository inventoryRepository;
+
+    @Transactional(readOnly = true)
+    public InventoryQuantityResponse getQuantityByProductId(Long productId) {
+        if (productId == null || productId <= 0) {
+            throw new IllegalArgumentException("Product ID must be a positive number");
+        }
+
+        Inventory inventory = inventoryRepository.findByProductId(productId)
+                .orElseThrow(() -> new InventoryNotFoundException("Inventory not found for productId: " + productId));
+
+        return InventoryQuantityResponse.from(inventory);
+    }
 
     @Transactional
     public InventoryDeductResponse deductStock(InventoryDeductRequest request) {

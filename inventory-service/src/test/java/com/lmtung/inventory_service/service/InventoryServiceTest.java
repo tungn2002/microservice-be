@@ -3,6 +3,7 @@ package com.lmtung.inventory_service.service;
 import com.lmtung.inventory_service.dto.InventoryDeductRequest;
 import com.lmtung.inventory_service.dto.InventoryDeductResponse;
 import com.lmtung.inventory_service.dto.InventoryItemRequest;
+import com.lmtung.inventory_service.dto.InventoryQuantityResponse;
 import com.lmtung.inventory_service.exception.InsufficientStockException;
 import com.lmtung.inventory_service.exception.InventoryNotFoundException;
 import com.lmtung.inventory_service.model.Inventory;
@@ -32,6 +33,43 @@ class InventoryServiceTest {
 
     @InjectMocks
     private InventoryService inventoryService;
+
+    @Test
+    void getQuantityByProductId_whenFound_shouldReturnQuantity() {
+        when(inventoryRepository.findByProductId(10L)).thenReturn(Optional.of(
+                Inventory.builder().id(1L).productId(10L).quantity(25).build()
+        ));
+
+        InventoryQuantityResponse response = inventoryService.getQuantityByProductId(10L);
+
+        assertThat(response.productId()).isEqualTo(10L);
+        assertThat(response.quantity()).isEqualTo(25);
+        verify(inventoryRepository).findByProductId(10L);
+    }
+
+    @Test
+    void getQuantityByProductId_whenMissing_shouldThrowInventoryNotFoundException() {
+        when(inventoryRepository.findByProductId(99L)).thenReturn(Optional.empty());
+
+        assertThatThrownBy(() -> inventoryService.getQuantityByProductId(99L))
+                .isInstanceOf(InventoryNotFoundException.class)
+                .hasMessageContaining("99");
+
+        verify(inventoryRepository).findByProductId(99L);
+    }
+
+    @Test
+    void getQuantityByProductId_whenProductIdInvalid_shouldThrowIllegalArgumentException() {
+        assertThatThrownBy(() -> inventoryService.getQuantityByProductId(null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("positive");
+
+        assertThatThrownBy(() -> inventoryService.getQuantityByProductId(0L))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("positive");
+
+        verifyNoInteractions(inventoryRepository);
+    }
 
     @Test
     void deductStock_whenStockAvailable_shouldDeductInSortedProductIdOrderAndReturnRemaining() {
