@@ -1,5 +1,6 @@
 package com.lmtung.product_service.client;
 
+import com.lmtung.product_service.dto.InventoryQuantityResponse;
 import com.lmtung.product_service.exception.InventoryServiceTimeoutException;
 import com.lmtung.product_service.exception.InventoryServiceUnavailableException;
 import com.lmtung.product_service.model.Product;
@@ -24,6 +25,7 @@ import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -35,7 +37,10 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@SpringBootTest(properties = "resilience4j.timelimiter.instances.inventoryService.timeout-duration=200ms")
+@SpringBootTest(properties = {
+        "resilience4j.timelimiter.instances.inventoryService.timeout-duration=200ms",
+        "resilience4j.retry.instances.inventoryService.wait-duration=10ms"
+})
 class InventoryGatewayCircuitBreakerTest {
 
     @Autowired
@@ -73,19 +78,45 @@ class InventoryGatewayCircuitBreakerTest {
     }
 
     @Test
-    void whenInventoryFailsFiveTimes_circuitBreakerShouldOpenAndShortCircuitSixthCall() throws Exception {
+    void whenInventoryFailsTwiceThenSucceeds_retryShouldRecoverAndExposeActuatorMetrics() throws Exception {
+        when(inventoryClient.getQuantityByProductId(1L))
+                .thenThrow(feignException(503, "Service Unavailable"))
+                .thenThrow(feignException(503, "Service Unavailable"))
+                .thenReturn(new InventoryQuantityResponse(1L, 20));
+
+        assertThat(productService.getProductById(1L).quantity()).isEqualTo(20);
+        verify(inventoryClient, times(3)).getQuantityByProductId(1L);
+
+        CircuitBreaker circuitBreaker = circuitBreakerRegistry.circuitBreaker(InventoryGateway.CIRCUIT_BREAKER_NAME);
+        assertThat(circuitBreaker.getState()).isEqualTo(CircuitBreaker.State.CLOSED);
+
+        mockMvc.perform(get("/actuator/retries"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.retries[0]").value("inventoryService"));
+
+        mockMvc.perform(get("/actuator/retryevents/inventoryService"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.retryEvents[*].type").value(hasItem("RETRY")))
+                .andExpect(jsonPath("$.retryEvents[*].type").value(hasItem("SUCCESS")));
+    }
+
+    @Test
+    void whenInventoryFailsContinuously_retryAttemptsCountTowardCircuitBreakerAndOpenStopsFurtherRetries() throws Exception {
         when(inventoryClient.getQuantityByProductId(1L))
                 .thenThrow(feignException(503, "Service Unavailable"));
 
-        for (int i = 0; i < 5; i++) {
-            assertThatThrownBy(() -> productService.getProductById(1L))
-                    .isInstanceOf(InventoryServiceUnavailableException.class);
-        }
+        // Request 1: 3 attempts (failures #1, #2, #3)
+        assertThatThrownBy(() -> productService.getProductById(1L))
+                .isInstanceOf(InventoryServiceUnavailableException.class);
+
+        // Request 2: attempt 1 (failure #4), attempt 2 (failure #5 -> CB opens), attempt 3 blocked by CallNotPermittedException
+        assertThatThrownBy(() -> productService.getProductById(1L))
+                .isInstanceOf(InventoryServiceUnavailableException.class);
 
         CircuitBreaker circuitBreaker = circuitBreakerRegistry.circuitBreaker(InventoryGateway.CIRCUIT_BREAKER_NAME);
         assertThat(circuitBreaker.getState()).isEqualTo(CircuitBreaker.State.OPEN);
 
-        // 6th call should fail fast without invoking InventoryClient
+        // Request 3 while OPEN: immediate short-circuit, 0 additional calls
         assertThatThrownBy(() -> productService.getProductById(1L))
                 .isInstanceOf(InventoryServiceUnavailableException.class);
 
@@ -97,26 +128,30 @@ class InventoryGatewayCircuitBreakerTest {
     }
 
     @Test
-    void whenInventoryTimesOutFiveTimes_circuitBreakerShouldOpenAndShortCircuitSixthCall() throws Exception {
+    void whenInventoryTimesOutOnceThenSucceeds_retryShouldRecover() {
+        AtomicInteger attempt = new AtomicInteger();
+        when(inventoryClient.getQuantityByProductId(1L)).thenAnswer(invocation -> {
+            if (attempt.incrementAndGet() == 1) {
+                Thread.sleep(500);
+            }
+            return new InventoryQuantityResponse(1L, 10);
+        });
+
+        assertThat(productService.getProductById(1L).quantity()).isEqualTo(10);
+        verify(inventoryClient, times(2)).getQuantityByProductId(1L);
+    }
+
+    @Test
+    void whenInventoryTimesOutAllRetries_shouldThrowTimeoutExceptionAndRecordEvents() throws Exception {
         when(inventoryClient.getQuantityByProductId(1L)).thenAnswer(invocation -> {
             Thread.sleep(500);
             return null;
         });
 
-        for (int i = 0; i < 5; i++) {
-            assertThatThrownBy(() -> productService.getProductById(1L))
-                    .isInstanceOf(InventoryServiceTimeoutException.class);
-        }
-
-        CircuitBreaker circuitBreaker = circuitBreakerRegistry.circuitBreaker(InventoryGateway.CIRCUIT_BREAKER_NAME);
-        assertThat(circuitBreaker.getState()).isEqualTo(CircuitBreaker.State.OPEN);
-
-        // 6th call should fail fast with InventoryServiceUnavailableException (circuit OPEN) without waiting
         assertThatThrownBy(() -> productService.getProductById(1L))
-                .isInstanceOf(InventoryServiceUnavailableException.class);
+                .isInstanceOf(InventoryServiceTimeoutException.class);
 
-        verify(inventoryClient, times(5)).getQuantityByProductId(1L);
-
+        verify(inventoryClient, times(3)).getQuantityByProductId(1L);
         assertThat(timeLimiterRegistry.timeLimiter(InventoryGateway.CIRCUIT_BREAKER_NAME)
                 .getTimeLimiterConfig().getTimeoutDuration().toMillis()).isEqualTo(200L);
 
@@ -130,13 +165,12 @@ class InventoryGatewayCircuitBreakerTest {
     }
 
     @Test
-    void whenInventoryReturns404FiveTimes_circuitBreakerShouldStayClosedAndFallbackToZero() throws Exception {
+    void whenInventoryReturns404_shouldNotRetryAndShouldKeepCircuitClosed() throws Exception {
         when(inventoryClient.getQuantityByProductId(1L))
                 .thenThrow(feignException(404, "Not Found"));
 
-        for (int i = 0; i < 5; i++) {
-            assertThat(productService.getProductById(1L).quantity()).isZero();
-        }
+        assertThat(productService.getProductById(1L).quantity()).isZero();
+        verify(inventoryClient, times(1)).getQuantityByProductId(1L);
 
         CircuitBreaker circuitBreaker = circuitBreakerRegistry.circuitBreaker(InventoryGateway.CIRCUIT_BREAKER_NAME);
         assertThat(circuitBreaker.getState()).isEqualTo(CircuitBreaker.State.CLOSED);

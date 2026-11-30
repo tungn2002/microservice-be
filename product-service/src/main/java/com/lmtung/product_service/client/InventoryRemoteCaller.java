@@ -5,6 +5,7 @@ import com.lmtung.product_service.exception.InventoryServiceTimeoutException;
 import com.lmtung.product_service.exception.InventoryServiceUnavailableException;
 import feign.FeignException;
 import io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker;
+import io.github.resilience4j.retry.annotation.Retry;
 import io.github.resilience4j.timelimiter.annotation.TimeLimiter;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -32,7 +33,8 @@ public class InventoryRemoteCaller {
         this.inventoryExecutor = inventoryExecutor;
     }
 
-    @CircuitBreaker(name = RESILIENCE_INSTANCE_NAME, fallbackMethod = "getQuantityFallback")
+    @Retry(name = RESILIENCE_INSTANCE_NAME, fallbackMethod = "getQuantityFallback")
+    @CircuitBreaker(name = RESILIENCE_INSTANCE_NAME)
     @TimeLimiter(name = RESILIENCE_INSTANCE_NAME)
     public CompletableFuture<Integer> getQuantityAsync(Long productId) {
         return CompletableFuture.supplyAsync(() -> fetchQuantity(productId), inventoryExecutor);
