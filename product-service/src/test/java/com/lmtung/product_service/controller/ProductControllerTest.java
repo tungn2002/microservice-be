@@ -2,8 +2,11 @@ package com.lmtung.product_service.controller;
 
 import com.lmtung.product_service.dto.CreateProductRequest;
 import com.lmtung.product_service.dto.PageResponse;
+import com.lmtung.product_service.dto.ProductDetailResponse;
 import com.lmtung.product_service.dto.ProductResponse;
 import com.lmtung.product_service.exception.GlobalExceptionHandler;
+import com.lmtung.product_service.exception.InventoryServiceUnavailableException;
+import com.lmtung.product_service.exception.ProductNotFoundException;
 import com.lmtung.product_service.service.ProductService;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -142,5 +145,71 @@ class ProductControllerTest {
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.status").value(400))
                 .andExpect(jsonPath("$.message").value("Page index must not be less than zero"));
+    }
+
+    @Test
+    void getProductById_whenFound_shouldReturnProductDetailWithQuantity() throws Exception {
+        ProductDetailResponse response = new ProductDetailResponse(
+                1L,
+                "Mechanical Keyboard",
+                new BigDecimal("129.99"),
+                "RGB hot-swappable keyboard",
+                15
+        );
+
+        when(productService.getProductById(1L)).thenReturn(response);
+
+        mockMvc.perform(get("/api/products/1"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.id").value(1))
+                .andExpect(jsonPath("$.name").value("Mechanical Keyboard"))
+                .andExpect(jsonPath("$.price").value(129.99))
+                .andExpect(jsonPath("$.description").value("RGB hot-swappable keyboard"))
+                .andExpect(jsonPath("$.quantity").value(15));
+
+        verify(productService).getProductById(1L);
+    }
+
+    @Test
+    void getProductById_whenNotFound_shouldReturnNotFound() throws Exception {
+        when(productService.getProductById(99L))
+                .thenThrow(new ProductNotFoundException("Product not found with id: 99"));
+
+        mockMvc.perform(get("/api/products/99"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.status").value(404))
+                .andExpect(jsonPath("$.message").value("Product not found with id: 99"));
+    }
+
+    @Test
+    void getProductById_whenIdInvalid_shouldReturnBadRequest() throws Exception {
+        when(productService.getProductById(0L))
+                .thenThrow(new IllegalArgumentException("Product ID must be a positive number"));
+
+        mockMvc.perform(get("/api/products/0"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value(400))
+                .andExpect(jsonPath("$.message").value("Product ID must be a positive number"));
+    }
+
+    @Test
+    void getProductById_whenIdTypeMismatch_shouldReturnBadRequest() throws Exception {
+        mockMvc.perform(get("/api/products/abc"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value(400))
+                .andExpect(jsonPath("$.message").value("Invalid value for parameter 'id', expected Long"));
+
+        verifyNoInteractions(productService);
+    }
+
+    @Test
+    void getProductById_whenInventoryUnavailable_shouldReturnServiceUnavailable() throws Exception {
+        when(productService.getProductById(1L))
+                .thenThrow(new InventoryServiceUnavailableException("Inventory service is unavailable for productId: 1", new RuntimeException()));
+
+        mockMvc.perform(get("/api/products/1"))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.status").value(503))
+                .andExpect(jsonPath("$.message").value("Inventory service is unavailable for productId: 1"));
     }
 }
