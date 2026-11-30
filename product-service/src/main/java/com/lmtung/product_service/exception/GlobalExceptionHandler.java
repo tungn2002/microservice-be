@@ -48,6 +48,12 @@ public class GlobalExceptionHandler {
         return buildErrorResponse(HttpStatus.SERVICE_UNAVAILABLE, ex.getMessage(), Map.of());
     }
 
+    @ExceptionHandler(InventoryServiceTimeoutException.class)
+    public ResponseEntity<ApiErrorResponse> handleInventoryServiceTimeoutException(
+            InventoryServiceTimeoutException ex) {
+        return buildErrorResponse(HttpStatus.GATEWAY_TIMEOUT, ex.getMessage(), Map.of());
+    }
+
     private ResponseEntity<ApiErrorResponse> buildErrorResponse(
             HttpStatus status,
             String message,

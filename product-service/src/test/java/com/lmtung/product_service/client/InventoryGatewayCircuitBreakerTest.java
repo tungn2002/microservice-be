@@ -1,5 +1,6 @@
 package com.lmtung.product_service.client;
 
+import com.lmtung.product_service.exception.InventoryServiceTimeoutException;
 import com.lmtung.product_service.exception.InventoryServiceUnavailableException;
 import com.lmtung.product_service.model.Product;
 import com.lmtung.product_service.repository.ProductRepository;
@@ -9,6 +10,7 @@ import feign.Request;
 import feign.RequestTemplate;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
+import io.github.resilience4j.timelimiter.TimeLimiterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -25,6 +27,7 @@ import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.hamcrest.Matchers.hasItem;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -32,7 +35,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@SpringBootTest
+@SpringBootTest(properties = "resilience4j.timelimiter.instances.inventoryService.timeout-duration=200ms")
 class InventoryGatewayCircuitBreakerTest {
 
     @Autowired
@@ -40,6 +43,9 @@ class InventoryGatewayCircuitBreakerTest {
 
     @Autowired
     private CircuitBreakerRegistry circuitBreakerRegistry;
+
+    @Autowired
+    private TimeLimiterRegistry timeLimiterRegistry;
 
     @Autowired
     private WebApplicationContext webApplicationContext;
@@ -88,6 +94,39 @@ class InventoryGatewayCircuitBreakerTest {
         mockMvc.perform(get("/actuator/circuitbreakers"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.circuitBreakers.inventoryService.state").value("OPEN"));
+    }
+
+    @Test
+    void whenInventoryTimesOutFiveTimes_circuitBreakerShouldOpenAndShortCircuitSixthCall() throws Exception {
+        when(inventoryClient.getQuantityByProductId(1L)).thenAnswer(invocation -> {
+            Thread.sleep(500);
+            return null;
+        });
+
+        for (int i = 0; i < 5; i++) {
+            assertThatThrownBy(() -> productService.getProductById(1L))
+                    .isInstanceOf(InventoryServiceTimeoutException.class);
+        }
+
+        CircuitBreaker circuitBreaker = circuitBreakerRegistry.circuitBreaker(InventoryGateway.CIRCUIT_BREAKER_NAME);
+        assertThat(circuitBreaker.getState()).isEqualTo(CircuitBreaker.State.OPEN);
+
+        // 6th call should fail fast with InventoryServiceUnavailableException (circuit OPEN) without waiting
+        assertThatThrownBy(() -> productService.getProductById(1L))
+                .isInstanceOf(InventoryServiceUnavailableException.class);
+
+        verify(inventoryClient, times(5)).getQuantityByProductId(1L);
+
+        assertThat(timeLimiterRegistry.timeLimiter(InventoryGateway.CIRCUIT_BREAKER_NAME)
+                .getTimeLimiterConfig().getTimeoutDuration().toMillis()).isEqualTo(200L);
+
+        mockMvc.perform(get("/actuator/timelimiters"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.timeLimiters[0]").value("inventoryService"));
+
+        mockMvc.perform(get("/actuator/timelimiterevents/inventoryService"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.timeLimiterEvents[*].type").value(hasItem("TIMEOUT")));
     }
 
     @Test

@@ -5,6 +5,7 @@ import com.lmtung.product_service.dto.PageResponse;
 import com.lmtung.product_service.dto.ProductDetailResponse;
 import com.lmtung.product_service.dto.ProductResponse;
 import com.lmtung.product_service.exception.GlobalExceptionHandler;
+import com.lmtung.product_service.exception.InventoryServiceTimeoutException;
 import com.lmtung.product_service.exception.InventoryServiceUnavailableException;
 import com.lmtung.product_service.exception.ProductNotFoundException;
 import com.lmtung.product_service.service.ProductService;
@@ -211,5 +212,16 @@ class ProductControllerTest {
                 .andExpect(status().isServiceUnavailable())
                 .andExpect(jsonPath("$.status").value(503))
                 .andExpect(jsonPath("$.message").value("Inventory service is unavailable for productId: 1"));
+    }
+
+    @Test
+    void getProductById_whenInventoryTimesOut_shouldReturnGatewayTimeout() throws Exception {
+        when(productService.getProductById(1L))
+                .thenThrow(new InventoryServiceTimeoutException("Inventory service timed out for productId: 1", new RuntimeException()));
+
+        mockMvc.perform(get("/api/products/1"))
+                .andExpect(status().isGatewayTimeout())
+                .andExpect(jsonPath("$.status").value(504))
+                .andExpect(jsonPath("$.message").value("Inventory service timed out for productId: 1"));
     }
 }
