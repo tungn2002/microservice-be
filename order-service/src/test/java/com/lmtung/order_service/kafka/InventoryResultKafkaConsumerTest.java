@@ -3,6 +3,7 @@ package com.lmtung.order_service.kafka;
 import com.lmtung.order_service.event.OrderInventoryResultEvent;
 import com.lmtung.order_service.model.OrderStatus;
 import com.lmtung.order_service.service.OrderSagaService;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -11,6 +12,7 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.ObjectMapper;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -39,15 +41,23 @@ class InventoryResultKafkaConsumerTest {
         OrderInventoryResultEvent event = new OrderInventoryResultEvent(
                 10L, "ORD-10", OrderStatus.CONFIRMED, null, Instant.now()
         );
+        ConsumerRecord<String, String> record = new ConsumerRecord<>(
+                "order-inventory-events", 0, 0L, "10", objectMapper.writeValueAsString(event)
+        );
+        record.headers().add("id", "evt-10".getBytes(StandardCharsets.UTF_8));
 
-        consumer.consume(objectMapper.writeValueAsString(event));
+        consumer.consume(record);
 
-        verify(orderSagaService).handleInventoryResult(event);
+        verify(orderSagaService).handleInventoryResult(event, "evt-10");
     }
 
     @Test
     void consume_whenMalformedJson_shouldThrowJacksonException() {
-        assertThatThrownBy(() -> consumer.consume("not-json"))
+        ConsumerRecord<String, String> record = new ConsumerRecord<>(
+                "order-inventory-events", 0, 0L, "10", "not-json"
+        );
+
+        assertThatThrownBy(() -> consumer.consume(record))
                 .isInstanceOf(JacksonException.class);
 
         verifyNoInteractions(orderSagaService);
@@ -59,10 +69,12 @@ class InventoryResultKafkaConsumerTest {
                 null, "ORD-10", OrderStatus.CONFIRMED, null, Instant.now()
         );
         doThrow(new IllegalArgumentException("orderId must not be null"))
-                .when(orderSagaService).handleInventoryResult(any());
+                .when(orderSagaService).handleInventoryResult(any(), any());
 
-        String payload = objectMapper.writeValueAsString(invalidEvent);
-        assertThatThrownBy(() -> consumer.consume(payload))
+        ConsumerRecord<String, String> record = new ConsumerRecord<>(
+                "order-inventory-events", 0, 0L, "10", objectMapper.writeValueAsString(invalidEvent)
+        );
+        assertThatThrownBy(() -> consumer.consume(record))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
@@ -72,10 +84,12 @@ class InventoryResultKafkaConsumerTest {
                 10L, "ORD-10", OrderStatus.CONFIRMED, null, Instant.now()
         );
         doThrow(new RuntimeException("DB connection lost"))
-                .when(orderSagaService).handleInventoryResult(any());
+                .when(orderSagaService).handleInventoryResult(any(), any());
 
-        String payload = objectMapper.writeValueAsString(event);
-        assertThatThrownBy(() -> consumer.consume(payload))
+        ConsumerRecord<String, String> record = new ConsumerRecord<>(
+                "order-inventory-events", 0, 0L, "10", objectMapper.writeValueAsString(event)
+        );
+        assertThatThrownBy(() -> consumer.consume(record))
                 .isInstanceOf(RuntimeException.class)
                 .hasMessageContaining("DB connection lost");
     }

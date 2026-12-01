@@ -43,8 +43,8 @@ public class GlobalExceptionHandler {
         return ResponseEntity.status(HttpStatus.NOT_FOUND).body(body);
     }
 
-    @ExceptionHandler(DuplicateOrderException.class)
-    public ResponseEntity<ApiErrorResponse> handleDuplicateOrderException(DuplicateOrderException ex) {
+    @ExceptionHandler({DuplicateOrderException.class, IdempotencyInProgressException.class})
+    public ResponseEntity<ApiErrorResponse> handleConflictExceptions(RuntimeException ex) {
         ApiErrorResponse body = new ApiErrorResponse(
                 HttpStatus.CONFLICT.value(),
                 ex.getMessage(),
@@ -52,6 +52,17 @@ public class GlobalExceptionHandler {
                 Instant.now()
         );
         return ResponseEntity.status(HttpStatus.CONFLICT).body(body);
+    }
+
+    @ExceptionHandler(IdempotencyPayloadMismatchException.class)
+    public ResponseEntity<ApiErrorResponse> handlePayloadMismatchException(IdempotencyPayloadMismatchException ex) {
+        ApiErrorResponse body = new ApiErrorResponse(
+                422,
+                ex.getMessage(),
+                Map.of(),
+                Instant.now()
+        );
+        return ResponseEntity.status(422).body(body);
     }
 
     @ExceptionHandler(MissingRequestHeaderException.class)

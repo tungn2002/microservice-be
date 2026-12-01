@@ -31,8 +31,14 @@ public class ProcessedOrder {
     @Column(nullable = false, unique = true)
     private Long orderId;
 
+    @Column(name = "event_id", length = 64, unique = true)
+    private String eventId;
+
     @Column(nullable = false, length = 32)
     private String status;
+
+    @Column(length = 500)
+    private String reason;
 
     @Column(nullable = false)
     private Instant processedAt;

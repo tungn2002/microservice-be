@@ -1,11 +1,13 @@
 package com.lmtung.order_service.controller;
 
+import com.lmtung.order_service.dto.IdempotentOrderResult;
 import com.lmtung.order_service.dto.OrderLineItemsDto;
 import com.lmtung.order_service.dto.OrderLineItemsResponse;
 import com.lmtung.order_service.dto.OrderRequest;
 import com.lmtung.order_service.dto.OrderResponse;
-import com.lmtung.order_service.exception.DuplicateOrderException;
 import com.lmtung.order_service.exception.GlobalExceptionHandler;
+import com.lmtung.order_service.exception.IdempotencyInProgressException;
+import com.lmtung.order_service.exception.IdempotencyPayloadMismatchException;
 import com.lmtung.order_service.exception.OrderNotFoundException;
 import com.lmtung.order_service.model.OrderStatus;
 import com.lmtung.order_service.service.OrderIdempotencyService;
@@ -29,6 +31,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -64,13 +67,14 @@ class OrderControllerTest {
         );
 
         when(orderIdempotencyService.placeOrder(eq(IDEMPOTENCY_KEY), any(OrderRequest.class)))
-                .thenReturn(response);
+                .thenReturn(new IdempotentOrderResult(response, 201, false));
 
         mockMvc.perform(post("/api/orders")
                         .header("Idempotency-Key", IDEMPOTENCY_KEY)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(request)))
                 .andExpect(status().isCreated())
+                .andExpect(header().string("Idempotent-Replayed", "false"))
                 .andExpect(jsonPath("$.id").value(1))
                 .andExpect(jsonPath("$.orderNumber").value(IDEMPOTENCY_KEY))
                 .andExpect(jsonPath("$.status").value("PENDING"))
@@ -80,6 +84,32 @@ class OrderControllerTest {
                 .andExpect(jsonPath("$.orderLineItemsList[0].quantity").value(2));
 
         verify(orderIdempotencyService).placeOrder(IDEMPOTENCY_KEY, request);
+    }
+
+    @Test
+    void placeOrder_whenReplayed_shouldReturnOkWithReplayHeader() throws Exception {
+        OrderRequest request = new OrderRequest(List.of(
+                new OrderLineItemsDto(101L, new BigDecimal("199.99"), 2)
+        ));
+        OrderResponse response = new OrderResponse(
+                1L,
+                IDEMPOTENCY_KEY,
+                OrderStatus.CONFIRMED,
+                null,
+                List.of(new OrderLineItemsResponse(10L, 101L, new BigDecimal("199.99"), 2))
+        );
+
+        when(orderIdempotencyService.placeOrder(eq(IDEMPOTENCY_KEY), any(OrderRequest.class)))
+                .thenReturn(new IdempotentOrderResult(response, 200, true));
+
+        mockMvc.perform(post("/api/orders")
+                        .header("Idempotency-Key", IDEMPOTENCY_KEY)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(request)))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Idempotent-Replayed", "true"))
+                .andExpect(jsonPath("$.id").value(1))
+                .andExpect(jsonPath("$.status").value("CONFIRMED"));
     }
 
     @Test
@@ -99,12 +129,29 @@ class OrderControllerTest {
     }
 
     @Test
-    void placeOrder_whenDuplicateIdempotencyKey_shouldReturnConflict() throws Exception {
+    void placeOrder_whenPayloadMismatch_shouldReturnUnprocessableEntity() throws Exception {
         OrderRequest request = new OrderRequest(List.of(
                 new OrderLineItemsDto(101L, new BigDecimal("199.99"), 2)
         ));
         when(orderIdempotencyService.placeOrder(eq(IDEMPOTENCY_KEY), any(OrderRequest.class)))
-                .thenThrow(new DuplicateOrderException("Đơn hàng với mã " + IDEMPOTENCY_KEY + " đã được đặt trước đó rồi"));
+                .thenThrow(new IdempotencyPayloadMismatchException("Idempotency-Key mismatch"));
+
+        mockMvc.perform(post("/api/orders")
+                        .header("Idempotency-Key", IDEMPOTENCY_KEY)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(request)))
+                .andExpect(status().is(422))
+                .andExpect(jsonPath("$.status").value(422))
+                .andExpect(jsonPath("$.message").value("Idempotency-Key mismatch"));
+    }
+
+    @Test
+    void placeOrder_whenInProgress_shouldReturnConflict() throws Exception {
+        OrderRequest request = new OrderRequest(List.of(
+                new OrderLineItemsDto(101L, new BigDecimal("199.99"), 2)
+        ));
+        when(orderIdempotencyService.placeOrder(eq(IDEMPOTENCY_KEY), any(OrderRequest.class)))
+                .thenThrow(new IdempotencyInProgressException("Order is in progress"));
 
         mockMvc.perform(post("/api/orders")
                         .header("Idempotency-Key", IDEMPOTENCY_KEY)
@@ -112,7 +159,7 @@ class OrderControllerTest {
                         .content(objectMapper.writeValueAsString(request)))
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.status").value(409))
-                .andExpect(jsonPath("$.message").value("Đơn hàng với mã " + IDEMPOTENCY_KEY + " đã được đặt trước đó rồi"));
+                .andExpect(jsonPath("$.message").value("Order is in progress"));
     }
 
     @Test

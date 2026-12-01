@@ -3,7 +3,9 @@ package com.lmtung.order_service.service;
 import com.lmtung.order_service.event.OrderInventoryResultEvent;
 import com.lmtung.order_service.model.Order;
 import com.lmtung.order_service.model.OrderStatus;
+import com.lmtung.order_service.model.ProcessedEvent;
 import com.lmtung.order_service.repository.OrderRepository;
+import com.lmtung.order_service.repository.ProcessedEventRepository;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
@@ -14,6 +16,7 @@ import java.time.Instant;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -24,6 +27,9 @@ class OrderSagaServiceTest {
 
     @Mock
     private OrderRepository orderRepository;
+
+    @Mock
+    private ProcessedEventRepository processedEventRepository;
 
     @InjectMocks
     private OrderSagaService orderSagaService;
@@ -82,6 +88,19 @@ class OrderSagaServiceTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("PENDING");
 
+        verifyNoInteractions(orderRepository, processedEventRepository);
+    }
+
+    @Test
+    void handleInventoryResult_whenEventIdAlreadyProcessed_shouldSkipUpdate() {
+        OrderInventoryResultEvent event = new OrderInventoryResultEvent(
+                14L, "ORD-14", OrderStatus.CONFIRMED, null, Instant.now()
+        );
+        when(processedEventRepository.existsById("evt-14")).thenReturn(true);
+
+        orderSagaService.handleInventoryResult(event, "evt-14");
+
         verifyNoInteractions(orderRepository);
+        verify(processedEventRepository, never()).save(any(ProcessedEvent.class));
     }
 }

@@ -1,12 +1,12 @@
 package com.lmtung.order_service.controller;
 
+import com.lmtung.order_service.dto.IdempotentOrderResult;
 import com.lmtung.order_service.dto.OrderRequest;
 import com.lmtung.order_service.dto.OrderResponse;
 import com.lmtung.order_service.service.OrderIdempotencyService;
 import com.lmtung.order_service.service.OrderService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
-import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -28,8 +28,10 @@ public class OrderController {
     public ResponseEntity<OrderResponse> placeOrder(
             @RequestHeader("Idempotency-Key") String idempotencyKey,
             @Valid @RequestBody OrderRequest orderRequest) {
-        OrderResponse response = orderIdempotencyService.placeOrder(idempotencyKey, orderRequest);
-        return ResponseEntity.status(HttpStatus.CREATED).body(response);
+        IdempotentOrderResult result = orderIdempotencyService.placeOrder(idempotencyKey, orderRequest);
+        return ResponseEntity.status(result.httpStatus())
+                .header("Idempotent-Replayed", String.valueOf(result.replayed()))
+                .body(result.orderResponse());
     }
 
     @GetMapping("/{id}")

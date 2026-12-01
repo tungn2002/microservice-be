@@ -40,7 +40,7 @@ public class OrderKafkaConfig {
                             : record.topic() + ".DLT";
                     log.error("Routing failed Kafka record from topic={} partition={} offset={} key={} to DLT topic={}",
                             record.topic(), record.partition(), record.offset(), record.key(), targetTopic, ex);
-                    return new TopicPartition(targetTopic, record.partition());
+                    return new TopicPartition(targetTopic, -1);
                 }
         );
         recoverer.setFailIfSendResultIsError(true);

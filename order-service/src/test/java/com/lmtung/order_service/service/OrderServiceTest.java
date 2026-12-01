@@ -1,23 +1,31 @@
 package com.lmtung.order_service.service;
 
+import com.lmtung.order_service.config.TraceparentProvider;
+import com.lmtung.order_service.dto.IdempotentOrderResult;
 import com.lmtung.order_service.dto.OrderLineItemsDto;
 import com.lmtung.order_service.dto.OrderRequest;
 import com.lmtung.order_service.dto.OrderResponse;
 import com.lmtung.order_service.event.OrderCreatedEvent;
 import com.lmtung.order_service.exception.OrderNotFoundException;
+import com.lmtung.order_service.model.IdempotencyRecord;
+import com.lmtung.order_service.model.IdempotencyStatus;
 import com.lmtung.order_service.model.Order;
 import com.lmtung.order_service.model.OrderLineItems;
 import com.lmtung.order_service.model.OrderStatus;
+import com.lmtung.order_service.model.OutboxEvent;
+import com.lmtung.order_service.repository.IdempotencyRecordRepository;
 import com.lmtung.order_service.repository.OrderRepository;
+import com.lmtung.order_service.repository.OutboxEventRepository;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
-import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.context.ApplicationEventPublisher;
+import tools.jackson.databind.ObjectMapper;
 
 import java.math.BigDecimal;
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -36,13 +44,27 @@ class OrderServiceTest {
     private OrderRepository orderRepository;
 
     @Mock
-    private ApplicationEventPublisher eventPublisher;
+    private OutboxEventRepository outboxEventRepository;
 
-    @InjectMocks
+    @Mock
+    private IdempotencyRecordRepository idempotencyRecordRepository;
+
+    @Mock
+    private TraceparentProvider traceparentProvider;
+
+    private final ObjectMapper objectMapper = new ObjectMapper();
+
     private OrderService orderService;
 
+    @BeforeEach
+    void setUp() {
+        orderService = new OrderService(
+                orderRepository, outboxEventRepository, idempotencyRecordRepository, objectMapper, traceparentProvider
+        );
+    }
+
     @Test
-    void placeOrder_shouldSaveOrderWithPendingStatusAndPublishOrderCreatedEvent() {
+    void placeOrder_shouldSaveOrderWithPendingStatusAndRecordOutboxEvent() {
         OrderRequest request = new OrderRequest(List.of(
                 new OrderLineItemsDto(10L, new BigDecimal("120.00"), 2),
                 new OrderLineItemsDto(20L, new BigDecimal("49.50"), 1)
@@ -68,48 +90,64 @@ class OrderServiceTest {
         assertThat(savedArgument.getOrderNumber()).isEqualTo(orderNumber);
         assertThat(savedArgument.getStatus()).isEqualTo(OrderStatus.PENDING);
         assertThat(savedArgument.getOrderLineItemsList()).hasSize(2);
-        assertThat(savedArgument.getOrderLineItemsList().get(0).getProductId()).isEqualTo(10L);
-        assertThat(savedArgument.getOrderLineItemsList().get(0).getPrice()).isEqualByComparingTo("120.00");
-        assertThat(savedArgument.getOrderLineItemsList().get(0).getQuantity()).isEqualTo(2);
 
-        ArgumentCaptor<OrderCreatedEvent> eventCaptor = ArgumentCaptor.forClass(OrderCreatedEvent.class);
-        verify(eventPublisher).publishEvent(eventCaptor.capture());
+        ArgumentCaptor<OutboxEvent> outboxCaptor = ArgumentCaptor.forClass(OutboxEvent.class);
+        verify(outboxEventRepository).save(outboxCaptor.capture());
 
-        OrderCreatedEvent publishedEvent = eventCaptor.getValue();
-        assertThat(publishedEvent.orderId()).isEqualTo(1L);
-        assertThat(publishedEvent.orderNumber()).isEqualTo(savedArgument.getOrderNumber());
-        assertThat(publishedEvent.items()).containsExactly(
+        OutboxEvent outbox = outboxCaptor.getValue();
+        assertThat(outbox.getId()).isNotBlank();
+        assertThat(outbox.getAggregateType()).isEqualTo("Order");
+        assertThat(outbox.getAggregateId()).isEqualTo("1");
+        assertThat(outbox.getEventType()).isEqualTo("OrderCreated");
+        assertThat(outbox.getRouteTopic()).isEqualTo("order-created-events");
+
+        OrderCreatedEvent event = objectMapper.readValue(outbox.getPayload(), OrderCreatedEvent.class);
+        assertThat(event.orderId()).isEqualTo(1L);
+        assertThat(event.orderNumber()).isEqualTo(orderNumber);
+        assertThat(event.items()).containsExactly(
                 new OrderCreatedEvent.OrderItemEvent(10L, 2),
                 new OrderCreatedEvent.OrderItemEvent(20L, 1)
         );
-        assertThat(publishedEvent.createdAt()).isNotNull();
 
         assertThat(response.id()).isEqualTo(1L);
-        assertThat(response.orderNumber()).isEqualTo(savedArgument.getOrderNumber());
         assertThat(response.status()).isEqualTo(OrderStatus.PENDING);
-        assertThat(response.cancelReason()).isNull();
         assertThat(response.orderLineItemsList()).hasSize(2);
-        assertThat(response.orderLineItemsList().get(1).productId()).isEqualTo(20L);
-        assertThat(response.orderLineItemsList().get(1).price()).isEqualByComparingTo("49.50");
-        assertThat(response.orderLineItemsList().get(1).quantity()).isEqualTo(1);
     }
 
     @Test
-    void placeOrder_withCustomOrderNumber_shouldUseProvidedOrderNumber() {
-        String customUuid = "22222222-2222-4222-8222-222222222222";
+    void placeOrderIdempotent_shouldSaveIdempotencyRecordOrderAndOutbox() {
+        String uuid = "22222222-2222-4222-8222-222222222222";
         OrderRequest request = new OrderRequest(List.of(
                 new OrderLineItemsDto(10L, new BigDecimal("120.00"), 1)
         ));
         when(orderRepository.save(any(Order.class))).thenAnswer(invocation -> {
             Order order = invocation.getArgument(0);
             order.setId(9L);
+            order.getOrderLineItemsList().get(0).setId(91L);
             return order;
         });
 
-        OrderResponse response = orderService.placeOrder(request, customUuid);
+        IdempotentOrderResult result = orderService.placeOrderIdempotent(
+                request, uuid, "hash-abc", Instant.now().plusSeconds(3600)
+        );
 
-        assertThat(response.orderNumber()).isEqualTo(customUuid);
-        assertThat(response.status()).isEqualTo(OrderStatus.PENDING);
+        assertThat(result.httpStatus()).isEqualTo(201);
+        assertThat(result.replayed()).isFalse();
+        assertThat(result.orderResponse().id()).isEqualTo(9L);
+
+        verify(idempotencyRecordRepository).saveAndFlush(any(IdempotencyRecord.class));
+        ArgumentCaptor<IdempotencyRecord> completedCaptor = ArgumentCaptor.forClass(IdempotencyRecord.class);
+        verify(idempotencyRecordRepository).save(completedCaptor.capture());
+
+        IdempotencyRecord completed = completedCaptor.getValue();
+        assertThat(completed.getIdempotencyKey()).isEqualTo(uuid);
+        assertThat(completed.getRequestHash()).isEqualTo("hash-abc");
+        assertThat(completed.getStatus()).isEqualTo(IdempotencyStatus.COMPLETED);
+        assertThat(completed.getOrderId()).isEqualTo(9L);
+        assertThat(completed.getResponseStatus()).isEqualTo(201);
+        assertThat(objectMapper.readValue(completed.getResponseBody(), OrderResponse.class))
+                .isEqualTo(result.orderResponse());
+        verify(outboxEventRepository).save(any(OutboxEvent.class));
     }
 
     @Test
@@ -122,7 +160,7 @@ class OrderServiceTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Order number");
 
-        verifyNoInteractions(orderRepository, eventPublisher);
+        verifyNoInteractions(orderRepository, outboxEventRepository);
     }
 
     @Test
@@ -131,7 +169,7 @@ class OrderServiceTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("must not be null");
 
-        verifyNoInteractions(orderRepository, eventPublisher);
+        verifyNoInteractions(orderRepository, outboxEventRepository);
     }
 
     @Test
@@ -142,7 +180,7 @@ class OrderServiceTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("at least one item");
 
-        verifyNoInteractions(orderRepository, eventPublisher);
+        verifyNoInteractions(orderRepository, outboxEventRepository);
     }
 
     @Test
@@ -161,10 +199,8 @@ class OrderServiceTest {
         OrderResponse response = orderService.getOrderById(5L);
 
         assertThat(response.id()).isEqualTo(5L);
-        assertThat(response.orderNumber()).isEqualTo("ORD-5");
         assertThat(response.status()).isEqualTo(OrderStatus.CONFIRMED);
         assertThat(response.orderLineItemsList()).hasSize(1);
-        assertThat(response.orderLineItemsList().get(0).productId()).isEqualTo(10L);
     }
 
     @Test

@@ -5,16 +5,19 @@ import com.lmtung.order_service.dto.OrderRequest;
 import com.lmtung.order_service.dto.OrderResponse;
 import com.lmtung.order_service.event.OrderCreatedEvent;
 import com.lmtung.order_service.event.OrderInventoryResultEvent;
-import com.lmtung.order_service.kafka.OrderKafkaProducer;
 import com.lmtung.order_service.model.Order;
 import com.lmtung.order_service.model.OrderStatus;
+import com.lmtung.order_service.model.OutboxEvent;
 import com.lmtung.order_service.repository.OrderRepository;
+import com.lmtung.order_service.repository.OutboxEventRepository;
+import com.lmtung.order_service.repository.ProcessedEventRepository;
 import com.lmtung.order_service.service.OrderSagaService;
 import com.lmtung.order_service.service.OrderService;
 import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
+import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -31,6 +34,7 @@ import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import tools.jackson.databind.ObjectMapper;
 
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -42,7 +46,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
-import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -53,7 +56,7 @@ import static org.mockito.Mockito.verify;
 })
 @EmbeddedKafka(
         partitions = 1,
-        topics = {"order-created-events", "order-inventory-events", "order-inventory-events.DLT"}
+        topics = {"order-inventory-events", "order-inventory-events.DLT"}
 )
 @DirtiesContext
 class OrderKafkaSagaIntegrationTest {
@@ -67,11 +70,14 @@ class OrderKafkaSagaIntegrationTest {
     @MockitoSpyBean
     private OrderRepository orderRepository;
 
-    @MockitoSpyBean
-    private OrderSagaService orderSagaService;
+    @Autowired
+    private OutboxEventRepository outboxEventRepository;
+
+    @Autowired
+    private ProcessedEventRepository processedEventRepository;
 
     @MockitoSpyBean
-    private OrderKafkaProducer orderKafkaProducer;
+    private OrderSagaService orderSagaService;
 
     @Autowired
     private KafkaTemplate<String, String> kafkaTemplate;
@@ -79,40 +85,37 @@ class OrderKafkaSagaIntegrationTest {
     @Autowired
     private ObjectMapper objectMapper;
 
-    private Consumer<String, String> orderCreatedTestConsumer;
     private Consumer<String, String> orderInventoryDltTestConsumer;
 
     @BeforeEach
     void setUp() {
-        orderCreatedTestConsumer = createConsumer("order-created-events", "latest");
-        orderInventoryDltTestConsumer = createConsumer("order-inventory-events.DLT", "earliest");
+        outboxEventRepository.deleteAll();
+        processedEventRepository.deleteAll();
+        orderInventoryDltTestConsumer = createDltConsumer();
     }
 
     @AfterEach
     void tearDown() {
-        if (orderCreatedTestConsumer != null) {
-            orderCreatedTestConsumer.close();
-        }
         if (orderInventoryDltTestConsumer != null) {
             orderInventoryDltTestConsumer.close();
         }
-        reset(orderRepository, orderSagaService, orderKafkaProducer);
+        reset(orderRepository, orderSagaService);
     }
 
-    private Consumer<String, String> createConsumer(String topic, String autoOffsetReset) {
+    private Consumer<String, String> createDltConsumer() {
         Map<String, Object> props = KafkaTestUtils.consumerProps(
-                embeddedKafkaBroker, "test-verifier-" + topic + "-" + UUID.randomUUID(), false
+                embeddedKafkaBroker, "test-verifier-order-inventory-dlt-" + UUID.randomUUID(), false
         );
-        props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, autoOffsetReset);
+        props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
         Consumer<String, String> consumer = new DefaultKafkaConsumerFactory<>(
                 props, new StringDeserializer(), new StringDeserializer()
         ).createConsumer();
-        embeddedKafkaBroker.consumeFromAnEmbeddedTopic(consumer, topic);
+        embeddedKafkaBroker.consumeFromAnEmbeddedTopic(consumer, "order-inventory-events.DLT");
         return consumer;
     }
 
     @Test
-    void placeOrder_shouldCommitPendingOrderAndPublishEventAfterCommit() throws Exception {
+    void placeOrder_shouldCommitPendingOrderAndRecordOutboxEventAtomically() throws Exception {
         OrderRequest request = new OrderRequest(List.of(
                 new OrderLineItemsDto(10L, new BigDecimal("99.00"), 2)
         ));
@@ -121,19 +124,22 @@ class OrderKafkaSagaIntegrationTest {
 
         assertThat(created.status()).isEqualTo(OrderStatus.PENDING);
 
-        ConsumerRecord<String, String> record = KafkaTestUtils.getSingleRecord(
-                orderCreatedTestConsumer, "order-created-events", Duration.ofSeconds(10)
-        );
-        OrderCreatedEvent event = objectMapper.readValue(record.value(), OrderCreatedEvent.class);
+        List<OutboxEvent> outboxEvents = outboxEventRepository.findAll();
+        assertThat(outboxEvents).hasSize(1);
+        OutboxEvent outbox = outboxEvents.get(0);
+        assertThat(outbox.getAggregateType()).isEqualTo("Order");
+        assertThat(outbox.getAggregateId()).isEqualTo(String.valueOf(created.id()));
+        assertThat(outbox.getEventType()).isEqualTo("OrderCreated");
+        assertThat(outbox.getRouteTopic()).isEqualTo("order-created-events");
 
-        assertThat(record.key()).isEqualTo(String.valueOf(created.id()));
+        OrderCreatedEvent event = objectMapper.readValue(outbox.getPayload(), OrderCreatedEvent.class);
         assertThat(event.orderId()).isEqualTo(created.id());
         assertThat(event.orderNumber()).isEqualTo(created.orderNumber());
         assertThat(event.items()).containsExactly(new OrderCreatedEvent.OrderItemEvent(10L, 2));
     }
 
     @Test
-    void placeOrder_whenTransactionRollsBack_shouldNotPublishOrderCreatedEvent() {
+    void placeOrder_whenTransactionRollsBack_shouldNotPersistOutboxEvent() {
         OrderRequest request = new OrderRequest(List.of(
                 new OrderLineItemsDto(10L, new BigDecimal("99.00"), 1)
         ));
@@ -143,11 +149,11 @@ class OrderKafkaSagaIntegrationTest {
                 .isInstanceOf(RuntimeException.class)
                 .hasMessageContaining("Simulated DB failure");
 
-        verify(orderKafkaProducer, never()).sendOrderCreated(any());
+        assertThat(outboxEventRepository.count()).isZero();
     }
 
     @Test
-    void inventoryResultConsumer_shouldUpdatePendingOrderToConfirmedAndCancelled() throws Exception {
+    void inventoryResultConsumer_shouldUpdatePendingOrderAndDeduplicateByDebeziumEventId() throws Exception {
         OrderResponse orderToConfirm = orderService.placeOrder(new OrderRequest(List.of(
                 new OrderLineItemsDto(11L, new BigDecimal("20.00"), 1)
         )), UUID.randomUUID().toString());
@@ -155,6 +161,8 @@ class OrderKafkaSagaIntegrationTest {
                 new OrderLineItemsDto(12L, new BigDecimal("30.00"), 5)
         )), UUID.randomUUID().toString());
 
+        String confirmEventId = UUID.randomUUID().toString();
+        String cancelEventId = UUID.randomUUID().toString();
         OrderInventoryResultEvent confirmedEvent = new OrderInventoryResultEvent(
                 orderToConfirm.id(), orderToConfirm.orderNumber(), OrderStatus.CONFIRMED, null, Instant.now()
         );
@@ -162,17 +170,24 @@ class OrderKafkaSagaIntegrationTest {
                 orderToCancel.id(), orderToCancel.orderNumber(), OrderStatus.CANCELLED, "Out of stock", Instant.now()
         );
 
-        kafkaTemplate.send("order-inventory-events", String.valueOf(orderToConfirm.id()),
-                objectMapper.writeValueAsString(confirmedEvent)).get();
-        kafkaTemplate.send("order-inventory-events", String.valueOf(orderToCancel.id()),
-                objectMapper.writeValueAsString(cancelledEvent)).get();
+        sendWithIdHeader("order-inventory-events", String.valueOf(orderToConfirm.id()),
+                objectMapper.writeValueAsString(confirmedEvent), confirmEventId);
+        sendWithIdHeader("order-inventory-events", String.valueOf(orderToCancel.id()),
+                objectMapper.writeValueAsString(cancelledEvent), cancelEventId);
 
         awaitUntil(() -> {
             Order confirmed = orderRepository.findById(orderToConfirm.id()).orElseThrow();
             Order cancelled = orderRepository.findById(orderToCancel.id()).orElseThrow();
             return confirmed.getStatus() == OrderStatus.CONFIRMED
-                    && cancelled.getStatus() == OrderStatus.CANCELLED;
+                    && cancelled.getStatus() == OrderStatus.CANCELLED
+                    && processedEventRepository.existsById(confirmEventId)
+                    && processedEventRepository.existsById(cancelEventId);
         });
+
+        // Duplicate delivery with same Debezium eventId -> ignored cleanly via processed_events
+        sendWithIdHeader("order-inventory-events", String.valueOf(orderToConfirm.id()),
+                objectMapper.writeValueAsString(cancelledEvent), confirmEventId);
+        Thread.sleep(300);
 
         Order confirmed = orderRepository.findById(orderToConfirm.id()).orElseThrow();
         Order cancelled = orderRepository.findById(orderToCancel.id()).orElseThrow();
@@ -190,7 +205,7 @@ class OrderKafkaSagaIntegrationTest {
 
         doThrow(new RuntimeException("Temporary DB connection error"))
                 .doCallRealMethod()
-                .when(orderSagaService).handleInventoryResult(any());
+                .when(orderSagaService).handleInventoryResult(any(), any());
 
         OrderInventoryResultEvent confirmedEvent = new OrderInventoryResultEvent(
                 order.id(), order.orderNumber(), OrderStatus.CONFIRMED, null, Instant.now()
@@ -199,7 +214,7 @@ class OrderKafkaSagaIntegrationTest {
                 objectMapper.writeValueAsString(confirmedEvent)).get();
 
         awaitUntil(() -> orderRepository.findById(order.id()).orElseThrow().getStatus() == OrderStatus.CONFIRMED);
-        verify(orderSagaService, times(2)).handleInventoryResult(any());
+        verify(orderSagaService, times(2)).handleInventoryResult(any(), any());
         assertNoDltRecordForKey(String.valueOf(order.id()));
     }
 
@@ -210,7 +225,7 @@ class OrderKafkaSagaIntegrationTest {
         )), UUID.randomUUID().toString());
 
         doThrow(new RuntimeException("Persistent DB outage"))
-                .when(orderSagaService).handleInventoryResult(any());
+                .when(orderSagaService).handleInventoryResult(any(), any());
 
         OrderInventoryResultEvent confirmedEvent = new OrderInventoryResultEvent(
                 order.id(), order.orderNumber(), OrderStatus.CONFIRMED, null, Instant.now()
@@ -221,7 +236,7 @@ class OrderKafkaSagaIntegrationTest {
 
         ConsumerRecord<String, String> dltRecord = awaitDltRecordForKey(String.valueOf(order.id()));
         assertThat(dltRecord.value()).isEqualTo(payload);
-        verify(orderSagaService, times(3)).handleInventoryResult(any());
+        verify(orderSagaService, times(3)).handleInventoryResult(any(), any());
         assertThat(orderRepository.findById(order.id()).orElseThrow().getStatus()).isEqualTo(OrderStatus.PENDING);
     }
 
@@ -231,6 +246,12 @@ class OrderKafkaSagaIntegrationTest {
 
         ConsumerRecord<String, String> dltRecord = awaitDltRecordForKey("bad-key");
         assertThat(dltRecord.value()).isEqualTo("{bad-json");
+    }
+
+    private void sendWithIdHeader(String topic, String key, String payload, String eventId) throws Exception {
+        ProducerRecord<String, String> record = new ProducerRecord<>(topic, key, payload);
+        record.headers().add("id", eventId.getBytes(StandardCharsets.UTF_8));
+        kafkaTemplate.send(record).get();
     }
 
     private ConsumerRecord<String, String> awaitDltRecordForKey(String expectedKey) {
