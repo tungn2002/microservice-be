@@ -15,12 +15,14 @@ import com.lmtung.order_service.repository.OrderRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.redis.RedisConnectionFailureException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
+import org.springframework.data.redis.core.script.RedisScript;
 import tools.jackson.databind.ObjectMapper;
 
 import java.math.BigDecimal;
@@ -74,14 +76,15 @@ class OrderIdempotencyServiceTest {
     }
 
     @Test
-    void placeOrder_whenFirstRequest_shouldCreateOrderCacheAndReleaseLock() {
+    @SuppressWarnings("unchecked")
+    void placeOrder_whenFirstRequest_shouldCreateOrderCacheAndReleaseOwnedLockViaLua() {
         OrderRequest request = sampleRequest("99.00", 1);
         OrderResponse expected = new OrderResponse(1L, VALID_UUID, OrderStatus.PENDING, null, List.of());
         IdempotentOrderResult createdResult = new IdempotentOrderResult(expected, 201, false);
 
         when(valueOperations.get(CACHE_KEY)).thenReturn(null);
         when(idempotencyRecordRepository.findById(VALID_UUID)).thenReturn(Optional.empty());
-        when(valueOperations.setIfAbsent(LOCK_KEY, "1", Duration.ofSeconds(30))).thenReturn(true);
+        when(valueOperations.setIfAbsent(eq(LOCK_KEY), anyString(), eq(Duration.ofSeconds(30)))).thenReturn(true);
         when(orderService.placeOrderIdempotent(eq(request), eq(VALID_UUID), anyString(), any(Instant.class)))
                 .thenReturn(createdResult);
 
@@ -89,7 +92,10 @@ class OrderIdempotencyServiceTest {
 
         assertThat(actual).isEqualTo(createdResult);
         verify(valueOperations).set(eq(CACHE_KEY), anyString(), eq(Duration.ofHours(24)));
-        verify(redisTemplate).delete(LOCK_KEY);
+
+        ArgumentCaptor<String> lockTokenCaptor = ArgumentCaptor.forClass(String.class);
+        verify(valueOperations).setIfAbsent(eq(LOCK_KEY), lockTokenCaptor.capture(), eq(Duration.ofSeconds(30)));
+        verify(redisTemplate).execute(any(RedisScript.class), eq(List.of(LOCK_KEY)), eq(lockTokenCaptor.getValue()));
     }
 
     @Test
@@ -100,7 +106,7 @@ class OrderIdempotencyServiceTest {
 
         when(valueOperations.get(CACHE_KEY)).thenReturn(null);
         when(idempotencyRecordRepository.findById(VALID_UUID)).thenReturn(Optional.empty());
-        when(valueOperations.setIfAbsent(LOCK_KEY, "1", Duration.ofSeconds(30))).thenReturn(true);
+        when(valueOperations.setIfAbsent(eq(LOCK_KEY), anyString(), eq(Duration.ofSeconds(30)))).thenReturn(true);
         when(orderService.placeOrderIdempotent(eq(firstRequest), eq(VALID_UUID), anyString(), any(Instant.class)))
                 .thenAnswer(inv -> {
                     String hash = inv.getArgument(2);
@@ -135,7 +141,7 @@ class OrderIdempotencyServiceTest {
 
         when(valueOperations.get(CACHE_KEY)).thenReturn(null);
         when(idempotencyRecordRepository.findById(VALID_UUID)).thenReturn(Optional.empty());
-        when(valueOperations.setIfAbsent(LOCK_KEY, "1", Duration.ofSeconds(30))).thenReturn(true);
+        when(valueOperations.setIfAbsent(eq(LOCK_KEY), anyString(), eq(Duration.ofSeconds(30)))).thenReturn(true);
         when(orderService.placeOrderIdempotent(eq(firstRequest), eq(VALID_UUID), anyString(), any(Instant.class)))
                 .thenAnswer(inv -> {
                     String hash = inv.getArgument(2);
@@ -166,7 +172,7 @@ class OrderIdempotencyServiceTest {
         OrderRequest request = sampleRequest("99.00", 1);
         when(valueOperations.get(CACHE_KEY)).thenReturn(null);
         when(idempotencyRecordRepository.findById(VALID_UUID)).thenReturn(Optional.empty());
-        when(valueOperations.setIfAbsent(LOCK_KEY, "1", Duration.ofSeconds(30))).thenReturn(false);
+        when(valueOperations.setIfAbsent(eq(LOCK_KEY), anyString(), eq(Duration.ofSeconds(30)))).thenReturn(false);
 
         assertThatThrownBy(() -> idempotencyService.placeOrder(VALID_UUID, request))
                 .isInstanceOf(IdempotencyInProgressException.class)
@@ -176,12 +182,13 @@ class OrderIdempotencyServiceTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     void placeOrder_whenConcurrentInsertThrowsUniqueViolation_shouldReplayFromDb() {
         OrderRequest request = sampleRequest("99.00", 1);
         OrderResponse expected = new OrderResponse(7L, VALID_UUID, OrderStatus.PENDING, null, List.of());
 
         when(valueOperations.get(CACHE_KEY)).thenReturn(null);
-        when(valueOperations.setIfAbsent(LOCK_KEY, "1", Duration.ofSeconds(30))).thenReturn(true);
+        when(valueOperations.setIfAbsent(eq(LOCK_KEY), anyString(), eq(Duration.ofSeconds(30)))).thenReturn(true);
         when(orderService.placeOrderIdempotent(eq(request), eq(VALID_UUID), anyString(), any(Instant.class)))
                 .thenAnswer(inv -> {
                     String hash = inv.getArgument(2);
@@ -206,7 +213,7 @@ class OrderIdempotencyServiceTest {
         assertThat(result.httpStatus()).isEqualTo(200);
         assertThat(result.replayed()).isTrue();
         assertThat(result.orderResponse()).isEqualTo(expected);
-        verify(redisTemplate).delete(LOCK_KEY);
+        verify(redisTemplate).execute(any(RedisScript.class), eq(List.of(LOCK_KEY)), anyString());
     }
 
     @Test
@@ -217,7 +224,7 @@ class OrderIdempotencyServiceTest {
 
         when(valueOperations.get(CACHE_KEY)).thenThrow(new RedisConnectionFailureException("Redis down"));
         when(idempotencyRecordRepository.findById(VALID_UUID)).thenReturn(Optional.empty());
-        when(valueOperations.setIfAbsent(eq(LOCK_KEY), eq("1"), any(Duration.class)))
+        when(valueOperations.setIfAbsent(eq(LOCK_KEY), anyString(), any(Duration.class)))
                 .thenThrow(new RedisConnectionFailureException("Redis down"));
         when(orderService.placeOrderIdempotent(eq(request), eq(VALID_UUID), anyString(), any(Instant.class)))
                 .thenReturn(createdResult);
@@ -238,12 +245,13 @@ class OrderIdempotencyServiceTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     void placeOrder_whenIdempotencyRecordPurgedButOrderExists_shouldThrowDuplicateOrderException() {
         OrderRequest request = sampleRequest("99.00", 1);
 
         when(valueOperations.get(CACHE_KEY)).thenReturn(null);
         when(idempotencyRecordRepository.findById(VALID_UUID)).thenReturn(Optional.empty());
-        when(valueOperations.setIfAbsent(LOCK_KEY, "1", Duration.ofSeconds(30))).thenReturn(true);
+        when(valueOperations.setIfAbsent(eq(LOCK_KEY), anyString(), eq(Duration.ofSeconds(30)))).thenReturn(true);
         when(orderService.placeOrderIdempotent(eq(request), eq(VALID_UUID), anyString(), any(Instant.class)))
                 .thenThrow(new DataIntegrityViolationException("Duplicate order_number"));
         when(orderRepository.existsByOrderNumber(VALID_UUID)).thenReturn(true);
@@ -251,7 +259,7 @@ class OrderIdempotencyServiceTest {
         assertThatThrownBy(() -> idempotencyService.placeOrder(VALID_UUID, request))
                 .isInstanceOf(DuplicateOrderException.class)
                 .hasMessageContaining(VALID_UUID);
-        verify(redisTemplate).delete(LOCK_KEY);
+        verify(redisTemplate).execute(any(RedisScript.class), eq(List.of(LOCK_KEY)), anyString());
     }
 
     private OrderRequest sampleRequest(String price, int quantity) {

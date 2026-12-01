@@ -17,6 +17,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import tools.jackson.core.JacksonException;
@@ -44,6 +45,10 @@ public class OrderIdempotencyService {
     private static final String CACHE_KEY_PREFIX = "idempotency:order:";
     private static final String LOCK_KEY_PREFIX = "idempotency:lock:";
     private static final Duration IN_FLIGHT_LOCK_TTL = Duration.ofSeconds(30);
+    private static final RedisScript<Long> RELEASE_LOCK_SCRIPT = RedisScript.of(
+            "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
+            Long.class
+    );
 
     private final StringRedisTemplate redisTemplate;
     private final IdempotencyRecordRepository idempotencyRecordRepository;
@@ -83,11 +88,12 @@ public class OrderIdempotencyService {
         }
 
         try {
-            Instant expiresAt = Instant.now().plus(Duration.ofHours(ttlHours));
+            Duration ttl = Duration.ofHours(ttlHours);
+            Instant expiresAt = Instant.now().plus(ttl);
             IdempotentOrderResult result = orderService.placeOrderIdempotent(
                     orderRequest, normalizedUuid, requestHash, expiresAt
             );
-            cacheCompletedResultSafely(normalizedUuid, requestHash, result.orderResponse());
+            cacheCompletedResultSafely(normalizedUuid, requestHash, result.orderResponse(), ttl);
             return result;
         } catch (DataIntegrityViolationException ex) {
             Optional<IdempotencyRecord> racedRecord = idempotencyRecordRepository.findById(normalizedUuid);
@@ -101,7 +107,7 @@ public class OrderIdempotencyService {
             }
             throw ex;
         } finally {
-            releaseRedisLockSafely(lockKey, lockAttempt.acquired());
+            releaseRedisLockSafely(lockKey, lockAttempt.lockToken());
         }
     }
 
@@ -130,28 +136,29 @@ public class OrderIdempotencyService {
 
     private LockAttempt acquireRedisLock(String lockKey, String normalizedUuid, String requestHash) {
         if (!idempotencyEnabled) {
-            return new LockAttempt(false, null);
+            return new LockAttempt(null, null);
         }
+        String lockToken = UUID.randomUUID().toString();
         try {
-            Boolean acquired = redisTemplate.opsForValue().setIfAbsent(lockKey, "1", IN_FLIGHT_LOCK_TTL);
+            Boolean acquired = redisTemplate.opsForValue().setIfAbsent(lockKey, lockToken, IN_FLIGHT_LOCK_TTL);
             if (Boolean.FALSE.equals(acquired)) {
                 IdempotentOrderResult cached = checkRedisCache(normalizedUuid, requestHash);
                 if (cached != null) {
-                    return new LockAttempt(false, cached);
+                    return new LockAttempt(null, cached);
                 }
                 Optional<IdempotencyRecord> dbRecord = idempotencyRecordRepository.findById(normalizedUuid);
                 if (dbRecord.isPresent()) {
-                    return new LockAttempt(false, resolveExistingRecord(dbRecord.get(), requestHash));
+                    return new LockAttempt(null, resolveExistingRecord(dbRecord.get(), requestHash));
                 }
                 throw inProgressException(normalizedUuid);
             }
-            return new LockAttempt(Boolean.TRUE.equals(acquired), null);
+            return new LockAttempt(Boolean.TRUE.equals(acquired) ? lockToken : null, null);
         } catch (IdempotencyPayloadMismatchException | IdempotencyInProgressException ex) {
             throw ex;
         } catch (DataAccessException ex) {
             log.warn("Redis unavailable during lock acquisition for key={}; relying on DB idempotency_records",
                     normalizedUuid, ex);
-            return new LockAttempt(false, null);
+            return new LockAttempt(null, null);
         }
     }
 
@@ -163,12 +170,22 @@ public class OrderIdempotencyService {
             throw inProgressException(record.getIdempotencyKey());
         }
         OrderResponse response = objectMapper.readValue(record.getResponseBody(), OrderResponse.class);
-        cacheCompletedResultSafely(record.getIdempotencyKey(), requestHash, response);
+        if (record.getExpiresAt() != null) {
+            Duration remainingTtl = Duration.between(Instant.now(), record.getExpiresAt());
+            if (remainingTtl.isPositive()) {
+                cacheCompletedResultSafely(record.getIdempotencyKey(), requestHash, response, remainingTtl);
+            }
+        }
         return new IdempotentOrderResult(response, HttpStatus.OK.value(), true);
     }
 
-    private void cacheCompletedResultSafely(String normalizedUuid, String requestHash, OrderResponse response) {
-        if (!idempotencyEnabled || response == null) {
+    private void cacheCompletedResultSafely(
+            String normalizedUuid,
+            String requestHash,
+            OrderResponse response,
+            Duration ttl
+    ) {
+        if (!idempotencyEnabled || response == null || ttl == null || !ttl.isPositive()) {
             return;
         }
         try {
@@ -176,20 +193,18 @@ public class OrderIdempotencyService {
             String entryJson = objectMapper.writeValueAsString(
                     new CachedIdempotencyEntry(requestHash, responseJson)
             );
-            redisTemplate.opsForValue().set(
-                    CACHE_KEY_PREFIX + normalizedUuid, entryJson, Duration.ofHours(ttlHours)
-            );
+            redisTemplate.opsForValue().set(CACHE_KEY_PREFIX + normalizedUuid, entryJson, ttl);
         } catch (DataAccessException | JacksonException ex) {
             log.warn("Failed to populate Redis idempotency cache for key={}", normalizedUuid, ex);
         }
     }
 
-    private void releaseRedisLockSafely(String lockKey, boolean acquiredLock) {
-        if (!acquiredLock) {
+    private void releaseRedisLockSafely(String lockKey, String lockToken) {
+        if (lockToken == null) {
             return;
         }
         try {
-            redisTemplate.delete(lockKey);
+            redisTemplate.execute(RELEASE_LOCK_SCRIPT, List.of(lockKey), lockToken);
         } catch (DataAccessException ex) {
             log.warn("Failed to release Redis idempotency lock={}", lockKey, ex);
         }
@@ -248,6 +263,6 @@ public class OrderIdempotencyService {
     private record CachedIdempotencyEntry(String requestHash, String responseBody) {
     }
 
-    private record LockAttempt(boolean acquired, IdempotentOrderResult replay) {
+    private record LockAttempt(String lockToken, IdempotentOrderResult replay) {
     }
 }
