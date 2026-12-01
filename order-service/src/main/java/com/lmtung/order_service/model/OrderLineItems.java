@@ -26,6 +26,9 @@ public class OrderLineItems {
     private Long id;
 
     @Column(nullable = false)
+    private Long productId;
+
+    @Column(nullable = false)
     private BigDecimal price;
 
     @Column(nullable = false)

@@ -1,12 +1,15 @@
 package com.lmtung.order_service.dto;
 
 import com.lmtung.order_service.model.Order;
+import com.lmtung.order_service.model.OrderStatus;
 
 import java.util.List;
 
 public record OrderResponse(
         Long id,
         String orderNumber,
+        OrderStatus status,
+        String cancelReason,
         List<OrderLineItemsResponse> orderLineItemsList
 ) {
 
@@ -20,6 +23,8 @@ public record OrderResponse(
         return new OrderResponse(
                 order.getId(),
                 order.getOrderNumber(),
+                order.getStatus(),
+                order.getCancelReason(),
                 items
         );
     }
