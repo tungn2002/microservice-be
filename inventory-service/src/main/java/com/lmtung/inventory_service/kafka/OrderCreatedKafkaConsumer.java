@@ -9,12 +9,11 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.stereotype.Component;
-import tools.jackson.core.JacksonException;
 import tools.jackson.databind.ObjectMapper;
 
 /**
- * Consumes OrderCreatedEvent outside any DB transaction so that both committed deductions
- * and rolled-back failures reliably publish the saga outcome event to Kafka.
+ * Consumes OrderCreatedEvent outside any DB transaction and separates business rejections
+ * from technical failures so transient errors are retried or routed to the DLT under AckMode.RECORD.
  */
 @Slf4j
 @Component
@@ -30,37 +29,26 @@ public class OrderCreatedKafkaConsumer {
             groupId = "${spring.kafka.consumer.group-id:inventory-service-group}"
     )
     public void consume(String message) {
-        OrderCreatedEvent event;
-        try {
-            event = objectMapper.readValue(message, OrderCreatedEvent.class);
-        } catch (JacksonException ex) {
-            log.error("Failed to deserialize OrderCreatedEvent payload: {}", message, ex);
-            return;
+        OrderCreatedEvent event = objectMapper.readValue(message, OrderCreatedEvent.class);
+        if (event == null || event.orderId() == null) {
+            throw new IllegalArgumentException("OrderCreatedEvent and orderId must not be null");
         }
 
         handleOrderCreatedEvent(event);
     }
 
     public void handleOrderCreatedEvent(OrderCreatedEvent event) {
+        if (event == null || event.orderId() == null) {
+            throw new IllegalArgumentException("OrderCreatedEvent and orderId must not be null");
+        }
         try {
             inventorySagaService.processOrderDeduction(event);
             inventoryKafkaProducer.sendInventoryResult(OrderInventoryResultEvent.confirmed(event));
         } catch (InsufficientStockException | InventoryNotFoundException | IllegalArgumentException ex) {
-            log.warn("Stock deduction rejected for orderId={}: {}",
-                    event != null ? event.orderId() : null, ex.getMessage());
-            if (event != null && event.orderId() != null) {
-                inventoryKafkaProducer.sendInventoryResult(
-                        OrderInventoryResultEvent.cancelled(event, ex.getMessage())
-                );
-            }
-        } catch (Exception ex) {
-            log.error("Unexpected error while processing OrderCreatedEvent for orderId={}",
-                    event != null ? event.orderId() : null, ex);
-            if (event != null && event.orderId() != null) {
-                inventoryKafkaProducer.sendInventoryResult(
-                        OrderInventoryResultEvent.cancelled(event, "Inventory processing error: " + ex.getMessage())
-                );
-            }
+            log.warn("Stock deduction rejected for orderId={}: {}", event.orderId(), ex.getMessage());
+            inventoryKafkaProducer.sendInventoryResult(
+                    OrderInventoryResultEvent.cancelled(event, ex.getMessage())
+            );
         }
     }
 }

@@ -9,10 +9,12 @@ import com.lmtung.order_service.kafka.OrderKafkaProducer;
 import com.lmtung.order_service.model.Order;
 import com.lmtung.order_service.model.OrderStatus;
 import com.lmtung.order_service.repository.OrderRepository;
+import com.lmtung.order_service.service.OrderSagaService;
 import com.lmtung.order_service.service.OrderService;
 import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -42,6 +44,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 @SpringBootTest(properties = {
@@ -50,7 +53,7 @@ import static org.mockito.Mockito.verify;
 })
 @EmbeddedKafka(
         partitions = 1,
-        topics = {"order-created-events", "order-inventory-events"}
+        topics = {"order-created-events", "order-inventory-events", "order-inventory-events.DLT"}
 )
 @DirtiesContext
 class OrderKafkaSagaIntegrationTest {
@@ -65,6 +68,9 @@ class OrderKafkaSagaIntegrationTest {
     private OrderRepository orderRepository;
 
     @MockitoSpyBean
+    private OrderSagaService orderSagaService;
+
+    @MockitoSpyBean
     private OrderKafkaProducer orderKafkaProducer;
 
     @Autowired
@@ -74,17 +80,12 @@ class OrderKafkaSagaIntegrationTest {
     private ObjectMapper objectMapper;
 
     private Consumer<String, String> orderCreatedTestConsumer;
+    private Consumer<String, String> orderInventoryDltTestConsumer;
 
     @BeforeEach
     void setUp() {
-        Map<String, Object> props = KafkaTestUtils.consumerProps(
-                embeddedKafkaBroker, "test-order-created-verifier", false
-        );
-        props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "latest");
-        orderCreatedTestConsumer = new DefaultKafkaConsumerFactory<>(
-                props, new StringDeserializer(), new StringDeserializer()
-        ).createConsumer();
-        embeddedKafkaBroker.consumeFromAnEmbeddedTopic(orderCreatedTestConsumer, "order-created-events");
+        orderCreatedTestConsumer = createConsumer("order-created-events", "latest");
+        orderInventoryDltTestConsumer = createConsumer("order-inventory-events.DLT", "earliest");
     }
 
     @AfterEach
@@ -92,7 +93,22 @@ class OrderKafkaSagaIntegrationTest {
         if (orderCreatedTestConsumer != null) {
             orderCreatedTestConsumer.close();
         }
-        reset(orderRepository, orderKafkaProducer);
+        if (orderInventoryDltTestConsumer != null) {
+            orderInventoryDltTestConsumer.close();
+        }
+        reset(orderRepository, orderSagaService, orderKafkaProducer);
+    }
+
+    private Consumer<String, String> createConsumer(String topic, String autoOffsetReset) {
+        Map<String, Object> props = KafkaTestUtils.consumerProps(
+                embeddedKafkaBroker, "test-verifier-" + topic + "-" + UUID.randomUUID(), false
+        );
+        props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, autoOffsetReset);
+        Consumer<String, String> consumer = new DefaultKafkaConsumerFactory<>(
+                props, new StringDeserializer(), new StringDeserializer()
+        ).createConsumer();
+        embeddedKafkaBroker.consumeFromAnEmbeddedTopic(consumer, topic);
+        return consumer;
     }
 
     @Test
@@ -164,6 +180,83 @@ class OrderKafkaSagaIntegrationTest {
         assertThat(confirmed.getCancelReason()).isNull();
         assertThat(cancelled.getStatus()).isEqualTo(OrderStatus.CANCELLED);
         assertThat(cancelled.getCancelReason()).isEqualTo("Out of stock");
+    }
+
+    @Test
+    void inventoryResultConsumer_whenTransientErrorOccurs_shouldRetryAndEventuallyConfirmOrder() throws Exception {
+        OrderResponse order = orderService.placeOrder(new OrderRequest(List.of(
+                new OrderLineItemsDto(13L, new BigDecimal("40.00"), 1)
+        )), UUID.randomUUID().toString());
+
+        doThrow(new RuntimeException("Temporary DB connection error"))
+                .doCallRealMethod()
+                .when(orderSagaService).handleInventoryResult(any());
+
+        OrderInventoryResultEvent confirmedEvent = new OrderInventoryResultEvent(
+                order.id(), order.orderNumber(), OrderStatus.CONFIRMED, null, Instant.now()
+        );
+        kafkaTemplate.send("order-inventory-events", String.valueOf(order.id()),
+                objectMapper.writeValueAsString(confirmedEvent)).get();
+
+        awaitUntil(() -> orderRepository.findById(order.id()).orElseThrow().getStatus() == OrderStatus.CONFIRMED);
+        verify(orderSagaService, times(2)).handleInventoryResult(any());
+        assertNoDltRecordForKey(String.valueOf(order.id()));
+    }
+
+    @Test
+    void inventoryResultConsumer_whenRetriesExhausted_shouldPublishToDlt() throws Exception {
+        OrderResponse order = orderService.placeOrder(new OrderRequest(List.of(
+                new OrderLineItemsDto(14L, new BigDecimal("50.00"), 1)
+        )), UUID.randomUUID().toString());
+
+        doThrow(new RuntimeException("Persistent DB outage"))
+                .when(orderSagaService).handleInventoryResult(any());
+
+        OrderInventoryResultEvent confirmedEvent = new OrderInventoryResultEvent(
+                order.id(), order.orderNumber(), OrderStatus.CONFIRMED, null, Instant.now()
+        );
+        String payload = objectMapper.writeValueAsString(confirmedEvent);
+
+        kafkaTemplate.send("order-inventory-events", String.valueOf(order.id()), payload).get();
+
+        ConsumerRecord<String, String> dltRecord = awaitDltRecordForKey(String.valueOf(order.id()));
+        assertThat(dltRecord.value()).isEqualTo(payload);
+        verify(orderSagaService, times(3)).handleInventoryResult(any());
+        assertThat(orderRepository.findById(order.id()).orElseThrow().getStatus()).isEqualTo(OrderStatus.PENDING);
+    }
+
+    @Test
+    void inventoryResultConsumer_whenMalformedJson_shouldRouteDirectlyToDlt() throws Exception {
+        kafkaTemplate.send("order-inventory-events", "bad-key", "{bad-json").get();
+
+        ConsumerRecord<String, String> dltRecord = awaitDltRecordForKey("bad-key");
+        assertThat(dltRecord.value()).isEqualTo("{bad-json");
+    }
+
+    private ConsumerRecord<String, String> awaitDltRecordForKey(String expectedKey) {
+        long deadline = System.currentTimeMillis() + 10_000;
+        while (System.currentTimeMillis() < deadline) {
+            ConsumerRecords<String, String> records = orderInventoryDltTestConsumer.poll(Duration.ofMillis(250));
+            for (ConsumerRecord<String, String> record : records) {
+                if (expectedKey.equals(record.key())) {
+                    return record;
+                }
+            }
+        }
+        throw new AssertionError("Timed out waiting for DLT record with key=" + expectedKey);
+    }
+
+    private void assertNoDltRecordForKey(String unexpectedKey) {
+        long deadline = System.currentTimeMillis() + 500;
+        while (System.currentTimeMillis() < deadline) {
+            ConsumerRecords<String, String> records = orderInventoryDltTestConsumer.poll(Duration.ofMillis(100));
+            for (ConsumerRecord<String, String> record : records) {
+                if (unexpectedKey.equals(record.key())) {
+                    throw new AssertionError("Expected no DLT record for key=" + unexpectedKey
+                            + " but found value=" + record.value());
+                }
+            }
+        }
     }
 
     private void awaitUntil(BooleanSupplier condition) throws InterruptedException {

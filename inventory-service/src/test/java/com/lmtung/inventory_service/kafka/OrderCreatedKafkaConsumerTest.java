@@ -11,12 +11,14 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import tools.jackson.core.JacksonException;
 import tools.jackson.databind.ObjectMapper;
 
 import java.time.Instant;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.verify;
@@ -94,26 +96,25 @@ class OrderCreatedKafkaConsumerTest {
     }
 
     @Test
-    void consume_whenUnexpectedErrorOccurs_shouldPublishCancelledEvent() {
+    void consume_whenUnexpectedErrorOccurs_shouldPropagateWithoutCancelling() {
         OrderCreatedEvent event = new OrderCreatedEvent(
                 4L, "ORD-4", List.of(new OrderCreatedEvent.OrderItemEvent(10L, 1)), Instant.now()
         );
         doThrow(new RuntimeException("DB lock timeout"))
                 .when(inventorySagaService).processOrderDeduction(any());
 
-        consumer.consume(objectMapper.writeValueAsString(event));
+        String payload = objectMapper.writeValueAsString(event);
+        assertThatThrownBy(() -> consumer.consume(payload))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("DB lock timeout");
 
-        ArgumentCaptor<OrderInventoryResultEvent> resultCaptor = ArgumentCaptor.forClass(OrderInventoryResultEvent.class);
-        verify(inventoryKafkaProducer).sendInventoryResult(resultCaptor.capture());
-
-        assertThat(resultCaptor.getValue().orderId()).isEqualTo(4L);
-        assertThat(resultCaptor.getValue().status()).isEqualTo(OrderInventoryResultEvent.OrderResultStatus.CANCELLED);
-        assertThat(resultCaptor.getValue().reason()).contains("DB lock timeout");
+        verifyNoInteractions(inventoryKafkaProducer);
     }
 
     @Test
-    void consume_whenMalformedJson_shouldIgnoreWithoutThrowing() {
-        consumer.consume("{invalid-json");
+    void consume_whenMalformedJson_shouldThrowJacksonException() {
+        assertThatThrownBy(() -> consumer.consume("{invalid-json"))
+                .isInstanceOf(JacksonException.class);
 
         verifyNoInteractions(inventorySagaService, inventoryKafkaProducer);
     }

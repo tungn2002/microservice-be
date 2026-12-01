@@ -8,10 +8,14 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import tools.jackson.core.JacksonException;
 import tools.jackson.databind.ObjectMapper;
 
 import java.time.Instant;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 
@@ -42,9 +46,37 @@ class InventoryResultKafkaConsumerTest {
     }
 
     @Test
-    void consume_whenMalformedJson_shouldIgnoreWithoutThrowing() {
-        consumer.consume("not-json");
+    void consume_whenMalformedJson_shouldThrowJacksonException() {
+        assertThatThrownBy(() -> consumer.consume("not-json"))
+                .isInstanceOf(JacksonException.class);
 
         verifyNoInteractions(orderSagaService);
+    }
+
+    @Test
+    void consume_whenInvalidEvent_shouldThrowIllegalArgumentException() {
+        OrderInventoryResultEvent invalidEvent = new OrderInventoryResultEvent(
+                null, "ORD-10", OrderStatus.CONFIRMED, null, Instant.now()
+        );
+        doThrow(new IllegalArgumentException("orderId must not be null"))
+                .when(orderSagaService).handleInventoryResult(any());
+
+        String payload = objectMapper.writeValueAsString(invalidEvent);
+        assertThatThrownBy(() -> consumer.consume(payload))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void consume_whenTransientFailure_shouldPropagate() {
+        OrderInventoryResultEvent event = new OrderInventoryResultEvent(
+                10L, "ORD-10", OrderStatus.CONFIRMED, null, Instant.now()
+        );
+        doThrow(new RuntimeException("DB connection lost"))
+                .when(orderSagaService).handleInventoryResult(any());
+
+        String payload = objectMapper.writeValueAsString(event);
+        assertThatThrownBy(() -> consumer.consume(payload))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("DB connection lost");
     }
 }
