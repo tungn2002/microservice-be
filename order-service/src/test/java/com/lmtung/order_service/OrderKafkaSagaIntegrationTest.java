@@ -33,6 +33,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.function.BooleanSupplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -100,7 +101,7 @@ class OrderKafkaSagaIntegrationTest {
                 new OrderLineItemsDto(10L, new BigDecimal("99.00"), 2)
         ));
 
-        OrderResponse created = orderService.placeOrder(request);
+        OrderResponse created = orderService.placeOrder(request, UUID.randomUUID().toString());
 
         assertThat(created.status()).isEqualTo(OrderStatus.PENDING);
 
@@ -122,7 +123,7 @@ class OrderKafkaSagaIntegrationTest {
         ));
         doThrow(new RuntimeException("Simulated DB failure")).when(orderRepository).save(any(Order.class));
 
-        assertThatThrownBy(() -> orderService.placeOrder(request))
+        assertThatThrownBy(() -> orderService.placeOrder(request, UUID.randomUUID().toString()))
                 .isInstanceOf(RuntimeException.class)
                 .hasMessageContaining("Simulated DB failure");
 
@@ -133,10 +134,10 @@ class OrderKafkaSagaIntegrationTest {
     void inventoryResultConsumer_shouldUpdatePendingOrderToConfirmedAndCancelled() throws Exception {
         OrderResponse orderToConfirm = orderService.placeOrder(new OrderRequest(List.of(
                 new OrderLineItemsDto(11L, new BigDecimal("20.00"), 1)
-        )));
+        )), UUID.randomUUID().toString());
         OrderResponse orderToCancel = orderService.placeOrder(new OrderRequest(List.of(
                 new OrderLineItemsDto(12L, new BigDecimal("30.00"), 5)
-        )));
+        )), UUID.randomUUID().toString());
 
         OrderInventoryResultEvent confirmedEvent = new OrderInventoryResultEvent(
                 orderToConfirm.id(), orderToConfirm.orderNumber(), OrderStatus.CONFIRMED, null, Instant.now()

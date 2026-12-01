@@ -72,4 +72,19 @@ class OrderRepositoryTest {
         assertThat(reloaded.getStatus()).isEqualTo(OrderStatus.CONFIRMED);
         assertThat(reloaded.getCancelReason()).isNull();
     }
+
+    @Test
+    void existsByOrderNumber_shouldReturnTrueOnlyWhenOrderExists() {
+        String orderNumber = UUID.randomUUID().toString();
+        orderRepository.saveAndFlush(Order.builder()
+                .orderNumber(orderNumber)
+                .status(OrderStatus.PENDING)
+                .orderLineItemsList(List.of(
+                        OrderLineItems.builder().productId(1L).price(new BigDecimal("25.00")).quantity(1).build()
+                ))
+                .build());
+
+        assertThat(orderRepository.existsByOrderNumber(orderNumber)).isTrue();
+        assertThat(orderRepository.existsByOrderNumber(UUID.randomUUID().toString())).isFalse();
+    }
 }

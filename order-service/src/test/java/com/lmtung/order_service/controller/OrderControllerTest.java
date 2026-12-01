@@ -4,9 +4,11 @@ import com.lmtung.order_service.dto.OrderLineItemsDto;
 import com.lmtung.order_service.dto.OrderLineItemsResponse;
 import com.lmtung.order_service.dto.OrderRequest;
 import com.lmtung.order_service.dto.OrderResponse;
+import com.lmtung.order_service.exception.DuplicateOrderException;
 import com.lmtung.order_service.exception.GlobalExceptionHandler;
 import com.lmtung.order_service.exception.OrderNotFoundException;
 import com.lmtung.order_service.model.OrderStatus;
+import com.lmtung.order_service.service.OrderIdempotencyService;
 import com.lmtung.order_service.service.OrderService;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -21,6 +23,7 @@ import java.math.BigDecimal;
 import java.util.List;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -33,6 +36,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @Import(GlobalExceptionHandler.class)
 class OrderControllerTest {
 
+    private static final String IDEMPOTENCY_KEY = "11111111-1111-4111-8111-111111111111";
+
     @Autowired
     private MockMvc mockMvc;
 
@@ -42,6 +47,9 @@ class OrderControllerTest {
     @MockitoBean
     private OrderService orderService;
 
+    @MockitoBean
+    private OrderIdempotencyService orderIdempotencyService;
+
     @Test
     void placeOrder_shouldReturnCreatedOrderWithPendingStatus() throws Exception {
         OrderRequest request = new OrderRequest(List.of(
@@ -49,27 +57,62 @@ class OrderControllerTest {
         ));
         OrderResponse response = new OrderResponse(
                 1L,
-                "ORD-12345",
+                IDEMPOTENCY_KEY,
                 OrderStatus.PENDING,
                 null,
                 List.of(new OrderLineItemsResponse(10L, 101L, new BigDecimal("199.99"), 2))
         );
 
-        when(orderService.placeOrder(any(OrderRequest.class))).thenReturn(response);
+        when(orderIdempotencyService.placeOrder(eq(IDEMPOTENCY_KEY), any(OrderRequest.class)))
+                .thenReturn(response);
 
         mockMvc.perform(post("/api/orders")
+                        .header("Idempotency-Key", IDEMPOTENCY_KEY)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(request)))
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.id").value(1))
-                .andExpect(jsonPath("$.orderNumber").value("ORD-12345"))
+                .andExpect(jsonPath("$.orderNumber").value(IDEMPOTENCY_KEY))
                 .andExpect(jsonPath("$.status").value("PENDING"))
                 .andExpect(jsonPath("$.orderLineItemsList[0].id").value(10))
                 .andExpect(jsonPath("$.orderLineItemsList[0].productId").value(101))
                 .andExpect(jsonPath("$.orderLineItemsList[0].price").value(199.99))
                 .andExpect(jsonPath("$.orderLineItemsList[0].quantity").value(2));
 
-        verify(orderService).placeOrder(request);
+        verify(orderIdempotencyService).placeOrder(IDEMPOTENCY_KEY, request);
+    }
+
+    @Test
+    void placeOrder_whenMissingIdempotencyKeyHeader_shouldReturnBadRequest() throws Exception {
+        OrderRequest request = new OrderRequest(List.of(
+                new OrderLineItemsDto(101L, new BigDecimal("199.99"), 2)
+        ));
+
+        mockMvc.perform(post("/api/orders")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(request)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value(400))
+                .andExpect(jsonPath("$.message").value("Required header 'Idempotency-Key' is missing"));
+
+        verifyNoInteractions(orderIdempotencyService);
+    }
+
+    @Test
+    void placeOrder_whenDuplicateIdempotencyKey_shouldReturnConflict() throws Exception {
+        OrderRequest request = new OrderRequest(List.of(
+                new OrderLineItemsDto(101L, new BigDecimal("199.99"), 2)
+        ));
+        when(orderIdempotencyService.placeOrder(eq(IDEMPOTENCY_KEY), any(OrderRequest.class)))
+                .thenThrow(new DuplicateOrderException("Đơn hàng với mã " + IDEMPOTENCY_KEY + " đã được đặt trước đó rồi"));
+
+        mockMvc.perform(post("/api/orders")
+                        .header("Idempotency-Key", IDEMPOTENCY_KEY)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(request)))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.status").value(409))
+                .andExpect(jsonPath("$.message").value("Đơn hàng với mã " + IDEMPOTENCY_KEY + " đã được đặt trước đó rồi"));
     }
 
     @Test
@@ -77,13 +120,14 @@ class OrderControllerTest {
         OrderRequest invalidRequest = new OrderRequest(List.of());
 
         mockMvc.perform(post("/api/orders")
+                        .header("Idempotency-Key", IDEMPOTENCY_KEY)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(invalidRequest)))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.status").value(400))
                 .andExpect(jsonPath("$.errors.orderLineItemsDtoList").exists());
 
-        verifyNoInteractions(orderService);
+        verifyNoInteractions(orderIdempotencyService);
     }
 
     @Test
@@ -93,6 +137,7 @@ class OrderControllerTest {
         ));
 
         mockMvc.perform(post("/api/orders")
+                        .header("Idempotency-Key", IDEMPOTENCY_KEY)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(invalidRequest)))
                 .andExpect(status().isBadRequest())
@@ -101,7 +146,7 @@ class OrderControllerTest {
                 .andExpect(jsonPath("$.errors['orderLineItemsDtoList[0].price']").exists())
                 .andExpect(jsonPath("$.errors['orderLineItemsDtoList[0].quantity']").exists());
 
-        verifyNoInteractions(orderService);
+        verifyNoInteractions(orderIdempotencyService);
     }
 
     @Test

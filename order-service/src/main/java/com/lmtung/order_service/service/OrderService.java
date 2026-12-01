@@ -16,7 +16,6 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
 import java.util.List;
-import java.util.UUID;
 
 @Service
 @RequiredArgsConstructor
@@ -26,12 +25,15 @@ public class OrderService {
     private final ApplicationEventPublisher eventPublisher;
 
     @Transactional
-    public OrderResponse placeOrder(OrderRequest orderRequest) {
+    public OrderResponse placeOrder(OrderRequest orderRequest, String orderNumber) {
         if (orderRequest == null) {
             throw new IllegalArgumentException("OrderRequest must not be null");
         }
         if (orderRequest.orderLineItemsDtoList() == null || orderRequest.orderLineItemsDtoList().isEmpty()) {
             throw new IllegalArgumentException("Order must contain at least one item");
+        }
+        if (orderNumber == null || orderNumber.isBlank()) {
+            throw new IllegalArgumentException("Order number must not be blank");
         }
 
         List<OrderLineItems> lineItems = orderRequest.orderLineItemsDtoList().stream()
@@ -39,7 +41,7 @@ public class OrderService {
                 .toList();
 
         Order order = Order.builder()
-                .orderNumber(UUID.randomUUID().toString())
+                .orderNumber(orderNumber)
                 .status(OrderStatus.PENDING)
                 .orderLineItemsList(lineItems)
                 .build();

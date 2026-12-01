@@ -20,6 +20,7 @@ import org.springframework.context.ApplicationEventPublisher;
 import java.math.BigDecimal;
 import java.util.List;
 import java.util.Optional;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -57,13 +58,14 @@ class OrderServiceTest {
             return order;
         });
 
-        OrderResponse response = orderService.placeOrder(request);
+        String orderNumber = UUID.randomUUID().toString();
+        OrderResponse response = orderService.placeOrder(request, orderNumber);
 
         ArgumentCaptor<Order> orderCaptor = ArgumentCaptor.forClass(Order.class);
         verify(orderRepository).save(orderCaptor.capture());
 
         Order savedArgument = orderCaptor.getValue();
-        assertThat(savedArgument.getOrderNumber()).isNotBlank();
+        assertThat(savedArgument.getOrderNumber()).isEqualTo(orderNumber);
         assertThat(savedArgument.getStatus()).isEqualTo(OrderStatus.PENDING);
         assertThat(savedArgument.getOrderLineItemsList()).hasSize(2);
         assertThat(savedArgument.getOrderLineItemsList().get(0).getProductId()).isEqualTo(10L);
@@ -93,8 +95,39 @@ class OrderServiceTest {
     }
 
     @Test
+    void placeOrder_withCustomOrderNumber_shouldUseProvidedOrderNumber() {
+        String customUuid = "22222222-2222-4222-8222-222222222222";
+        OrderRequest request = new OrderRequest(List.of(
+                new OrderLineItemsDto(10L, new BigDecimal("120.00"), 1)
+        ));
+        when(orderRepository.save(any(Order.class))).thenAnswer(invocation -> {
+            Order order = invocation.getArgument(0);
+            order.setId(9L);
+            return order;
+        });
+
+        OrderResponse response = orderService.placeOrder(request, customUuid);
+
+        assertThat(response.orderNumber()).isEqualTo(customUuid);
+        assertThat(response.status()).isEqualTo(OrderStatus.PENDING);
+    }
+
+    @Test
+    void placeOrder_whenOrderNumberBlank_shouldThrowIllegalArgumentException() {
+        OrderRequest request = new OrderRequest(List.of(
+                new OrderLineItemsDto(10L, new BigDecimal("120.00"), 1)
+        ));
+
+        assertThatThrownBy(() -> orderService.placeOrder(request, " "))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Order number");
+
+        verifyNoInteractions(orderRepository, eventPublisher);
+    }
+
+    @Test
     void placeOrder_whenRequestIsNull_shouldThrowIllegalArgumentException() {
-        assertThatThrownBy(() -> orderService.placeOrder(null))
+        assertThatThrownBy(() -> orderService.placeOrder(null, "11111111-1111-4111-8111-111111111111"))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("must not be null");
 
@@ -105,7 +138,7 @@ class OrderServiceTest {
     void placeOrder_whenLineItemsEmpty_shouldThrowIllegalArgumentException() {
         OrderRequest emptyRequest = new OrderRequest(List.of());
 
-        assertThatThrownBy(() -> orderService.placeOrder(emptyRequest))
+        assertThatThrownBy(() -> orderService.placeOrder(emptyRequest, "11111111-1111-4111-8111-111111111111"))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("at least one item");
 

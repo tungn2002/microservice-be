@@ -9,6 +9,8 @@ import org.springframework.data.repository.query.Param;
 
 public interface OrderRepository extends JpaRepository<Order, Long> {
 
+    boolean existsByOrderNumber(String orderNumber);
+
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Query("UPDATE Order o SET o.status = :newStatus, o.cancelReason = :cancelReason " +
             "WHERE o.id = :orderId AND o.status = :expectedStatus")
